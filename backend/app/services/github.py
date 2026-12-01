@@ -1,0 +1,156 @@
+from datetime import datetime, timezone
+from io import BytesIO
+from zipfile import BadZipFile, ZipFile
+
+import httpx
+
+from app.core.config import settings
+
+API = "https://api.github.com"
+
+
+class GitHubIntegrationError(RuntimeError):
+    def __init__(self, code: str, message: str, http_status: int):
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+        self.message = message
+
+
+_last_successful_sync_at: datetime | None = None
+
+
+def mark_sync_succeeded() -> None:
+    global _last_successful_sync_at
+    _last_successful_sync_at = datetime.now(timezone.utc)
+
+
+def last_successful_sync_at() -> str | None:
+    return _last_successful_sync_at.isoformat() if _last_successful_sync_at else None
+
+
+def _check_response(response: httpx.Response) -> None:
+    status = response.status_code
+    if status == 401:
+        raise GitHubIntegrationError(
+            "authentication_failed",
+            "GitHub rejected the configured token. Check that it is valid and has access to the selected repositories.",
+            401,
+        )
+    if status == 429 or (status == 403 and response.headers.get("X-RateLimit-Remaining") == "0"):
+        raise GitHubIntegrationError(
+            "rate_limited", "GitHub API rate limit reached. Retry after the reset window.", 429
+        )
+    if status == 403:
+        raise GitHubIntegrationError(
+            "authentication_failed",
+            "GitHub denied access. Check the token's repository and Actions permissions.",
+            403,
+        )
+    if status >= 500:
+        raise GitHubIntegrationError(
+            "temporarily_unavailable", "GitHub is temporarily unavailable. Try again shortly.", 503
+        )
+    if status >= 400:
+        raise GitHubIntegrationError(
+            "temporarily_unavailable", f"GitHub request failed with status {status}.", 502
+        )
+
+
+async def request(path: str, params: dict | None = None):
+    if not settings.github_token:
+        raise GitHubIntegrationError(
+            "not_configured",
+            "GitHub is not connected. Configure GITHUB_TOKEN in the backend environment.",
+            503,
+        )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {settings.github_token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            response = await client.get(f"{API}{path}", params=params, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise GitHubIntegrationError(
+            "temporarily_unavailable", "GitHub request timed out. Try again shortly.", 503
+        ) from exc
+    except httpx.RequestError as exc:
+        raise GitHubIntegrationError(
+            "temporarily_unavailable", "GitHub could not be reached. Try again shortly.", 503
+        ) from exc
+    _check_response(response)
+    return response.json()
+
+
+async def repositories():
+    return await request("/user/repos", {"per_page": 100, "sort": "updated"})
+
+
+async def workflow_runs(owner: str, repo: str):
+    return await request(f"/repos/{owner}/{repo}/actions/runs", {"per_page": 100})
+
+
+async def run_jobs(owner: str, repo: str, run_id: int):
+    return await request(f"/repos/{owner}/{repo}/actions/runs/{run_id}/jobs", {"per_page": 100})
+
+
+async def integration_status() -> dict:
+    base = {
+        "token_configured": bool(settings.github_token),
+        "last_successful_sync_at": last_successful_sync_at(),
+    }
+    if not settings.github_token:
+        return {
+            **base,
+            "status": "not_configured",
+            "account_login": None,
+            "message": "GitHub is not connected. Configure GITHUB_TOKEN in the backend environment to synchronize repositories and workflow runs.",
+        }
+    try:
+        profile = await request("/user")
+    except GitHubIntegrationError as exc:
+        return {**base, "status": exc.code, "account_login": None, "message": exc.message}
+    login = profile.get("login") if isinstance(profile, dict) else None
+    return {**base, "status": "connected", "account_login": login, "message": None}
+
+
+async def run_log_text(owner: str, repo: str, run_id: int) -> str:
+    if not settings.github_token:
+        raise GitHubIntegrationError(
+            "not_configured",
+            "GitHub is not connected. Configure GITHUB_TOKEN in the backend environment.",
+            503,
+        )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {settings.github_token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+            response = await client.get(f"{API}/repos/{owner}/{repo}/actions/runs/{run_id}/logs", headers=headers)
+    except httpx.TimeoutException as exc:
+        raise GitHubIntegrationError(
+            "temporarily_unavailable", "GitHub log download timed out. Try again shortly.", 503
+        ) from exc
+    except httpx.RequestError as exc:
+        raise GitHubIntegrationError(
+            "temporarily_unavailable", "GitHub could not be reached to download logs.", 503
+        ) from exc
+    if response.status_code == 404:
+        raise RuntimeError("Workflow logs are missing or the temporary log archive has expired.")
+    _check_response(response)
+    try:
+        with ZipFile(BytesIO(response.content)) as archive:
+            chunks = [
+                archive.read(name).decode("utf-8", errors="replace")
+                for name in archive.namelist()
+                if name.lower().endswith((".txt", ".log"))
+            ]
+            if not chunks:
+                raise RuntimeError("The workflow log archive contained no readable text logs.")
+            return "\n".join(chunks)[:settings.max_log_chars]
+    except BadZipFile as exc:
+        raise RuntimeError("GitHub returned an invalid workflow log archive.") from exc
