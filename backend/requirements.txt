@@ -1,6 +1,10 @@
-fastapi
-uvicorn[standard]
-sqlalchemy
-alembic
-psycopg[binary]
-pydantic-settings
+fastapi>=0.115,<0.120
+starlette>=0.40,<0.46
+uvicorn[standard]>=0.30,<1
+pydantic-settings>=2.5,<3
+sqlalchemy>=2.0,<2.1
+alembic>=1.13,<2
+httpx>=0.27,<1
+openai>=1.40,<3
+psycopg[binary]>=3.2,<4
+pytest>=8,<9

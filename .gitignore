@@ -1,4 +1,6 @@
 .env
+backend/.env
+.dist/
 .venv/
 __pycache__/
 *.py[cod]
@@ -6,3 +8,6 @@ __pycache__/
 *.db
 node_modules/
 dist/
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo

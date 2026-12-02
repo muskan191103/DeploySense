@@ -1,14 +1,24 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pathlib import Path
+
+
+ROOT_DIR = Path(__file__).resolve().parents[3]
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(ROOT_DIR / ".env", ROOT_DIR / "backend" / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
-
-    database_url: str
+    database_url: str = "sqlite:///./backend/deploysense.db"
+    synthetic_data_mode: bool = True
+    github_token: str | None = None
+    openai_api_key: str | None = None
+    openai_model: str | None = None
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    max_log_chars: int = 20000
+    github_webhook_secret: str | None = None
 
 
 settings = Settings()
