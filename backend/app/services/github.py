@@ -85,15 +85,42 @@ async def request(path: str, params: dict | None = None):
 
 
 async def repositories():
-    return await request("/user/repos", {"per_page": 100, "sort": "updated"})
+    return await _all_pages("/user/repos", {"sort": "updated"})
 
 
 async def workflow_runs(owner: str, repo: str):
-    return await request(f"/repos/{owner}/{repo}/actions/runs", {"per_page": 100})
+    runs = await _all_pages(f"/repos/{owner}/{repo}/actions/runs", collection_key="workflow_runs")
+    return {"workflow_runs": runs}
 
 
 async def run_jobs(owner: str, repo: str, run_id: int):
-    return await request(f"/repos/{owner}/{repo}/actions/runs/{run_id}/jobs", {"per_page": 100})
+    jobs = await _all_pages(
+        f"/repos/{owner}/{repo}/actions/runs/{run_id}/jobs",
+        collection_key="jobs",
+    )
+    return {"jobs": jobs}
+
+
+async def _all_pages(path: str, params: dict | None = None, collection_key: str | None = None) -> list:
+    page_size = 100
+    page = 1
+    items = []
+    while True:
+        response = await request(
+            path,
+            {**(params or {}), "per_page": page_size, "page": page},
+        )
+        page_items = response if collection_key is None else response.get(collection_key)
+        if not isinstance(page_items, list):
+            raise GitHubIntegrationError(
+                "invalid_response",
+                "GitHub returned an unexpected response while listing resources.",
+                502,
+            )
+        items.extend(page_items)
+        if len(page_items) < page_size:
+            return items
+        page += 1
 
 
 async def integration_status() -> dict:
@@ -140,7 +167,11 @@ async def run_log_text(owner: str, repo: str, run_id: int) -> str:
             "temporarily_unavailable", "GitHub could not be reached to download logs.", 503
         ) from exc
     if response.status_code == 404:
-        raise RuntimeError("Workflow logs are missing or the temporary log archive has expired.")
+        raise GitHubIntegrationError(
+            "logs_unavailable",
+            "Workflow logs are missing or the temporary log archive has expired.",
+            404,
+        )
     _check_response(response)
     try:
         with ZipFile(BytesIO(response.content)) as archive:

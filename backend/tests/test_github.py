@@ -56,3 +56,53 @@ def test_configured_but_rejected_token_status(monkeypatch):
     status = asyncio.run(github.integration_status())
     assert status["status"] == "authentication_failed"
     assert status["token_configured"] is True
+
+
+def test_repository_listing_fetches_all_pages(monkeypatch):
+    requested_pages = []
+
+    async def paged_request(path, params=None):
+        requested_pages.append((path, params["page"], params["per_page"]))
+        start = (params["page"] - 1) * params["per_page"]
+        end = start + (100 if params["page"] == 1 else 1)
+        return [{"full_name": f"owner/repo-{index}"} for index in range(start, end)]
+
+    monkeypatch.setattr(github, "request", paged_request)
+    repos = asyncio.run(github.repositories())
+
+    assert len(repos) == 101
+    assert [page for _, page, _ in requested_pages] == [1, 2]
+    assert all(per_page == 100 for _, _, per_page in requested_pages)
+
+
+@pytest.mark.parametrize(
+    ("function", "path", "collection_key"),
+    [
+        (lambda: github.workflow_runs("owner", "repo"), "/repos/owner/repo/actions/runs", "workflow_runs"),
+        (lambda: github.run_jobs("owner", "repo", 7), "/repos/owner/repo/actions/runs/7/jobs", "jobs"),
+    ],
+)
+def test_workflow_resource_listing_fetches_all_pages(monkeypatch, function, path, collection_key):
+    requested_pages = []
+
+    async def paged_request(request_path, params=None):
+        requested_pages.append((request_path, params["page"]))
+        count = 100 if params["page"] == 1 else 1
+        return {collection_key: [{"id": index} for index in range(count)]}
+
+    monkeypatch.setattr(github, "request", paged_request)
+    result = asyncio.run(function())
+
+    assert len(result[collection_key]) == 101
+    assert requested_pages == [(path, 1), (path, 2)]
+
+
+def test_paginated_listing_rejects_unexpected_github_response(monkeypatch):
+    async def invalid_request(_path, _params=None):
+        return {"unexpected": []}
+
+    monkeypatch.setattr(github, "request", invalid_request)
+    with pytest.raises(github.GitHubIntegrationError) as error:
+        asyncio.run(github.workflow_runs("owner", "repo"))
+
+    assert error.value.code == "invalid_response"
