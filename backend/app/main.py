@@ -103,15 +103,33 @@ async def sync_repository_runs(repository_id: int, db: Session = Depends(get_db)
     for item in remote.get("workflow_runs", []):
         github_id = str(item["id"])
         run = db.scalar(select(WorkflowRun).where(WorkflowRun.repository_id == repo.id, WorkflowRun.github_id == github_id))
+        started_at = datetime.fromisoformat((item.get("run_started_at") or item["created_at"]).replace("Z", "+00:00"))
+        completed_at = item.get("updated_at")
+        duration_seconds = 0
+        if completed_at and item.get("status") == "completed":
+            duration_seconds = max(
+                0,
+                int((datetime.fromisoformat(completed_at.replace("Z", "+00:00")) - started_at).total_seconds()),
+            )
         if run is None:
-            run = WorkflowRun(repository_id=repo.id, github_id=github_id, workflow_name=item.get("name") or "Workflow", branch=item.get("head_branch") or "unknown", commit_sha=item.get("head_sha"), status=item.get("status") or "unknown", conclusion=item.get("conclusion"), started_at=datetime.fromisoformat((item.get("run_started_at") or item["created_at"]).replace("Z", "+00:00")), html_url=item.get("html_url"), is_synthetic=False)
+            run = WorkflowRun(repository_id=repo.id, github_id=github_id, workflow_name=item.get("name") or "Workflow", branch=item.get("head_branch") or "unknown", commit_sha=item.get("head_sha"), status=item.get("status") or "unknown", conclusion=item.get("conclusion"), started_at=started_at, duration_seconds=duration_seconds, html_url=item.get("html_url"), is_synthetic=False)
             db.add(run); db.flush(); imported += 1
         else:
-            run.status = item.get("status") or run.status; run.conclusion = item.get("conclusion"); run.html_url = item.get("html_url")
+            run.workflow_name = item.get("name") or run.workflow_name
+            run.branch = item.get("head_branch") or run.branch
+            run.commit_sha = item.get("head_sha") or run.commit_sha
+            run.status = item.get("status") or run.status
+            run.conclusion = item.get("conclusion")
+            run.started_at = started_at
+            run.duration_seconds = duration_seconds
+            run.html_url = item.get("html_url") or run.html_url
         if run.conclusion == "failure" and not run.log_text:
             try:
                 run.log_text = await github.run_log_text(owner, name, int(github_id))
-            except RuntimeError:
+            except github.GitHubIntegrationError as exc:
+                if exc.code != "logs_unavailable":
+                    raise HTTPException(exc.http_status, detail={"code": exc.code, "message": exc.message}) from exc
+                logger.info("Logs unavailable for GitHub run %s/%s#%s", owner, name, github_id)
                 run.log_text = ""
     db.commit()
     github.mark_sync_succeeded()
@@ -242,11 +260,28 @@ async def github_webhook(request: Request, db: Session = Depends(get_db)):
     data = json.loads(body or b"{}")
     if event != "workflow_run" or data.get("action") != "completed": return {"accepted": True, "processed": False}
     wr = data.get("workflow_run", {}); repo_name = data.get("repository", {}).get("full_name")
-    if not repo_name: return {"accepted": True, "processed": False}
+    if not repo_name or wr.get("id") is None: return {"accepted": True, "processed": False}
     repo = db.scalar(select(Repository).where(Repository.full_name == repo_name))
-    if not repo: repo = Repository(full_name=repo_name); db.add(repo); db.flush()
+    if not repo: repo = Repository(full_name=repo_name, is_synthetic=False); db.add(repo); db.flush()
     existing = db.scalar(select(WorkflowRun).where(WorkflowRun.repository_id == repo.id, WorkflowRun.github_id == str(wr.get("id"))))
+    started_at = datetime.fromisoformat((wr.get("run_started_at") or wr.get("created_at") or datetime.now(timezone.utc).isoformat()).replace("Z", "+00:00"))
+    completed_at = wr.get("updated_at")
+    duration_seconds = 0
+    if completed_at:
+        duration_seconds = max(
+            0,
+            int((datetime.fromisoformat(completed_at.replace("Z", "+00:00")) - started_at).total_seconds()),
+        )
     if not existing:
-        db.add(WorkflowRun(repository_id=repo.id, github_id=str(wr.get("id")), workflow_name=wr.get("name", "Workflow"), branch=wr.get("head_branch", "main"), commit_sha=wr.get("head_sha"), status=wr.get("status", "completed"), conclusion=wr.get("conclusion"), html_url=wr.get("html_url"), started_at=datetime.fromisoformat(wr["created_at"].replace("Z", "+00:00")) if wr.get("created_at") else datetime.now(timezone.utc)))
+        db.add(WorkflowRun(repository_id=repo.id, github_id=str(wr["id"]), workflow_name=wr.get("name", "Workflow"), branch=wr.get("head_branch", "main"), commit_sha=wr.get("head_sha"), status=wr.get("status", "completed"), conclusion=wr.get("conclusion"), html_url=wr.get("html_url"), started_at=started_at, duration_seconds=duration_seconds, is_synthetic=False))
+    else:
+        existing.workflow_name = wr.get("name") or existing.workflow_name
+        existing.branch = wr.get("head_branch") or existing.branch
+        existing.commit_sha = wr.get("head_sha") or existing.commit_sha
+        existing.status = wr.get("status") or existing.status
+        existing.conclusion = wr.get("conclusion")
+        existing.html_url = wr.get("html_url") or existing.html_url
+        existing.started_at = started_at
+        existing.duration_seconds = duration_seconds
     db.commit()
     return {"accepted": True, "processed": True}

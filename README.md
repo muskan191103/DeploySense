@@ -7,7 +7,7 @@ AI-powered CI/CD failure intelligence. The prototype presents explanations as ev
 - FastAPI REST API with SQLAlchemy persistence, filtering, pagination, analytics, analysis, historical matches, evaluation submissions, and signed GitHub workflow completion webhook handling.
 - Deterministic ANSI cleanup, normalization, adjacent duplicate removal, secret redaction, bounded log input, failure classification, and line-referenced evidence.
 - Optional OpenAI analysis through a validated Pydantic response model. If no key is configured, the application uses deterministic rules and clearly labels the analysis source.
-- GitHub REST helpers for accessible repositories and workflow runs/jobs; repository sync endpoint.
+- GitHub REST helpers for accessible repositories and workflow runs/jobs, including all paginated results; sync imports run metadata and failed-run logs when GitHub still retains them.
 - Responsive React dashboard: overview, runs/history, analysis with log context and historical matches, trends, and evaluation state.
 - Optional synthetic sample data (3 repositories and 12 runs) with illustrative analysis and labeled fixtures. Synthetic examples are excluded from measured evaluation metrics.
 
@@ -69,7 +69,16 @@ Copy `.env.example` to `.env` and set:
 
 The backend reads `GITHUB_TOKEN` from the process environment, the repository root `.env`, or `backend/.env` (environment variables take precedence). Copy `.env.example` to `.env`, set the token locally, and restart the backend. The token stays on the backend and is never returned by the API.
 
-GitHub helpers use official REST endpoints and handle timeouts/status failures; repository sync currently lists the first 100 repositories, and run/job retrieval helpers are available for incremental integration. Production sync of complete runs, job logs and pagination, webhook queueing, and rate limiting are follow-up work. Never expose a token in the frontend.
+GitHub helpers use official REST endpoints and handle timeouts/status failures. Repository and run synchronization follows every API page (100 items per page), and updates existing run metadata so webhook-created runs stay current. Failed-run log downloads are best-effort because GitHub may have expired older log archives. The signed webhook stores completed run metadata; synchronize the repository afterward to retrieve retained logs. Webhook delivery is processed inline rather than through a durable queue, and rate limiting/backoff is not implemented. Never expose a token in the frontend.
+
+### Enable GitHub webhooks
+
+1. Put a long random value in `GITHUB_WEBHOOK_SECRET` in `.env`, then restart the backend.
+2. In the GitHub repository, open **Settings → Webhooks → Add webhook**.
+3. Set the payload URL to `https://YOUR_PUBLIC_HOST/api/webhooks/github`, content type to `application/json`, and secret to the same value.
+4. Choose **Let me select individual events**, select **Workflow runs**, and save the webhook.
+
+GitHub must be able to reach the backend over HTTPS; `localhost` is not reachable by GitHub. For a local demo, use a temporary HTTPS tunnel only if you understand that it exposes your development server. Do not commit the webhook secret or token. After receiving a completion event, call `POST /api/repositories/{repository_id}/sync` to import available failed-run logs.
 
 ## Database and sample data
 
@@ -95,6 +104,8 @@ npm run build
 ```
 
 Tests use local data and no real GitHub/OpenAI credentials. Current tests cover preprocessing/redaction, deterministic classification, evidence checking, metric edge cases, health, and pagination validation.
+
+GitHub Actions runs the backend tests and frontend production build on pushes and pull requests using `.github/workflows/ci.yml`. No GitHub or OpenAI secrets are needed for CI.
 
 ## Security and limitations
 
