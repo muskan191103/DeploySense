@@ -10,7 +10,7 @@ import {
   CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ResponsiveContainer,
   Tooltip, XAxis, YAxis,
 } from 'recharts';
-import { API_BASE_URL, ApiRequestError, apiRequest, checkApiHealth, describeApiError, GITHUB_SYNC_TIMEOUT_MS, type ApiHealth } from './api';
+import { API_BASE_URL, ApiRequestError, apiRequest, checkApiHealth, describeApiError, GITHUB_SYNC_TIMEOUT_MS, type ApiHealth, ANALYSIS_TIMEOUT_MS } from './api';
 
 type Analysis = {
   category?: string;
@@ -346,7 +346,7 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode }),
-      }, 90_000);
+      }, ANALYSIS_TIMEOUT_MS);
       setDetail((current) => current ? { ...current, analysis: result } : current);
       setToastIsError(false); setToast('Failure analysis complete'); await load(false);
     } catch (e) { const message = describeApiError(e); setError(message); setToastIsError(true); setToast(message); }

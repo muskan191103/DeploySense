@@ -1,6 +1,7 @@
 export const API_BASE_URL = (import.meta.env.VITE_API_URL?.trim() || 'http://localhost:8000').replace(/\/+$/, '');
 const TIMEOUT_MS = 12_000;
 export const GITHUB_SYNC_TIMEOUT_MS = 60_000;
+export const ANALYSIS_TIMEOUT_MS = 150_000;
 
 export type ApiHealth = {
   status: 'ok' | 'degraded';

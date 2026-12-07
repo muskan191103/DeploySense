@@ -168,4 +168,4 @@ async def test_gemini_request_construction(monkeypatch):
     assert config.response_json_schema == (
         llm.FailureAnalysis.model_json_schema()
     )
-    assert config.temperature == 0.2
+    assert config.thinking_config.thinking_level == "LOW"

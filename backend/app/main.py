@@ -222,24 +222,112 @@ def get_run(run_id:int,request:Request,db:Session=Depends(get_db)):
     run=owned_run(db,current_account(request,db),run_id); result=run_out(run); result["log_text"]=run.log_text; return result
 
 @app.post("/api/runs/{run_id}/analyze")
-async def analyze_run(run_id:int,payload:AnalyzeRequest,request:Request,db:Session=Depends(get_db)):
-    run=owned_run(db,current_account(request,db),run_id)
-    if run.conclusion!="failure": raise HTTPException(400,"Only failed workflow runs can be analyzed.")
-    mode=payload.mode.lower()
-    if mode not in {"deterministic","gemini"}: raise HTTPException(422,"Analysis mode must be 'deterministic' or 'gemini'.")
-    if mode=="deterministic":
-        result={k:v for k,v in classify(run.log_text).items() if k!="cleaned_log"}; result["is_live_ai"]=False; result["analysis_source"]="deterministic rules"
+
+async def analyze_run(
+    run_id: int,
+    payload: AnalyzeRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    run = owned_run(
+        db,
+        current_account(request, db),
+        run_id,
+    )
+
+    if run.conclusion != "failure":
+        raise HTTPException(
+            400,
+            "Only failed workflow runs can be analyzed.",
+        )
+
+    mode = payload.mode.lower()
+
+    if mode not in {"deterministic", "gemini"}:
+        raise HTTPException(
+            422,
+            "Analysis mode must be 'deterministic' or 'gemini'.",
+        )
+
+    if mode == "deterministic":
+        result = {
+            k: v
+            for k, v in classify(run.log_text).items()
+            if k != "cleaned_log"
+        }
+
+        result["is_live_ai"] = False
+        result["analysis_source"] = "deterministic rules"
+
     else:
-        if not run.log_text.strip(): raise HTTPException(400,"No workflow logs are available for Gemini analysis.")
-        if not settings.gemini_api_key: raise HTTPException(503,"Gemini is temporarily unavailable or not configured. Deterministic analysis is still available.")
-        try: result=await analyze_with_gemini({"workflow":run.workflow_name,"repository":run.repository.full_name,"preprocessed_log":preprocess(run.log_text)[0]})
+        if not run.log_text.strip():
+            raise HTTPException(
+                400,
+                "No workflow logs are available for Gemini analysis.",
+            )
+
+        if not settings.gemini_api_key:
+            raise HTTPException(
+                503,
+                "Gemini is temporarily unavailable or not configured. "
+                "Deterministic analysis is still available.",
+            )
+
+        context = {
+            "workflow": run.workflow_name,
+            "repository": run.repository.full_name,
+            "preprocessed_log": preprocess(run.log_text)[0],
+        }
+
+        try:
+            result = await analyze_with_gemini(context)
+
         except Exception as exc:
-            logger.exception("Gemini analysis failed for run %s",run.id); raise HTTPException(502,"Gemini analysis is temporarily unavailable. Retry later or use deterministic analysis.") from exc
-        result["evidence"]=validate_evidence(result,run.log_text)["evidence"]; result["is_live_ai"]=True; result["analysis_source"]="Gemini AI"
-    row=db.scalar(select(Analysis).where(Analysis.run_id==run.id))
-    if row is None: db.add(Analysis(run_id=run.id,category=result["category"],confidence=result["confidence"],summary=result["summary"],payload=result))
-    else: row.category=result["category"]; row.confidence=result["confidence"]; row.summary=result["summary"]; row.payload=result
-    db.commit(); return result
+            logger.exception(
+                "Gemini analysis failed for run %s",
+                run.id,
+            )
+
+            raise HTTPException(
+                502,
+                "Gemini analysis is temporarily unavailable. "
+                "Retry later or use deterministic analysis.",
+            ) from exc
+
+        result["evidence"] = validate_evidence(
+            result,
+            run.log_text,
+        )["evidence"]
+
+        result["is_live_ai"] = True
+        result["analysis_source"] = "Gemini AI"
+
+    row = db.scalar(
+        select(Analysis).where(
+            Analysis.run_id == run.id
+        )
+    )
+
+    if row is None:
+        db.add(
+            Analysis(
+                run_id=run.id,
+                category=result["category"],
+                confidence=result["confidence"],
+                summary=result["summary"],
+                payload=result,
+            )
+        )
+    else:
+        row.category = result["category"]
+        row.confidence = result["confidence"]
+        row.summary = result["summary"]
+        row.payload = result
+
+    db.commit()
+
+    return result
+
 
 @app.get("/api/runs/{run_id}/analysis")
 def get_analysis(run_id:int,request:Request,db:Session=Depends(get_db)):
