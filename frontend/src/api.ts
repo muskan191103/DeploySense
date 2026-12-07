@@ -1,4 +1,4 @@
-export const API_BASE_URL = (import.meta.env.VITE_API_URL?.trim() || 'http://127.0.0.1:8000').replace(/\/+$/, '');
+export const API_BASE_URL = (import.meta.env.VITE_API_URL?.trim() || 'http://localhost:8000').replace(/\/+$/, '');
 const TIMEOUT_MS = 12_000;
 export const GITHUB_SYNC_TIMEOUT_MS = 60_000;
 
@@ -45,6 +45,7 @@ export async function apiRequest<T>(path: string, init?: RequestInit, timeoutMs 
     const response = await fetch(`${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`, {
       ...init,
       signal: controller.signal,
+      credentials: 'include',
       headers: { Accept: 'application/json', ...init?.headers },
     });
     const body = await readJson<Record<string, unknown>>(response);
@@ -72,6 +73,7 @@ export async function checkApiHealth(): Promise<ApiHealth> {
   try {
     const response = await fetch(`${API_BASE_URL}/api/health`, {
       signal: controller.signal,
+      credentials: 'include',
       headers: { Accept: 'application/json' },
     });
     const body = await readJson<ApiHealth>(response);

@@ -19,6 +19,12 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     max_log_chars: int = 20000
     github_webhook_secret: str | None = None
+    github_client_id: str | None = None
+    github_client_secret: str | None = None
+    session_secret: str | None = None
+    token_encryption_key: str | None = None
+    frontend_url: str = "http://localhost:5173"
+    backend_url: str = "http://localhost:8000"
 
 
 settings = Settings()

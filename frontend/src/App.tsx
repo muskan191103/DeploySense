@@ -55,6 +55,9 @@ type GitHubIntegration = {
   message: string | null;
 };
 type RunResponse = { items: Run[]; total: number; page: number; page_size: number };
+type AuthStatus = { connected: boolean; account: { login: string; avatar_url: string | null } | null; synced: boolean; repository_count: number; last_synced_at?: string | null };
+type AvailableRepository = { id: number | null; github_id: number; full_name: string; private: boolean; description: string | null; selected: boolean };
+
 
 const PAGE_SIZE = 20;
 const PALETTE = ['var(--blue)', 'var(--green)', 'var(--amber)', 'var(--red)', 'var(--purple)', 'var(--cyan)'];
@@ -73,7 +76,7 @@ const PAGE_PATH: Record<Page, string> = {
 };
 function pageAtPath(path: string): Page {
   if (/^\/runs\/\d+\/?$/.test(path) || /^\/runs\/?$/.test(path)) return 'Pipeline Runs';
-  return ({ '/history': 'Run History', '/trends': 'Failure Trends', '/evaluation': 'Evaluation', '/settings': 'Settings', '/workspace': 'Workspace' } as Record<string, Page>)[path.replace(/\/$/, '')] || 'Overview';
+  return ({ '/history': 'Run History', '/trends': 'Failure Trends', '/evaluation': 'Evaluation', '/settings': 'Settings', '/workspace': 'Workspace' } as Record<string, Page>)[path.replace(/\/$/, '')] || 'Pipeline Runs';
 }
 const enc = (value: string) => encodeURIComponent(value);
 const formatDate = (value: string, options: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric', year: 'numeric' }) =>
@@ -83,6 +86,11 @@ const titleCase = (value: string) => value.replace(/_/g, ' ').replace(/\b\w/g, (
 
 export default function App() {
   const [page, setPage] = useState<Page>(() => pageAtPath(window.location.pathname));
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [availableRepos, setAvailableRepos] = useState<AvailableRepository[]>([]);
+  const [selectedRepoIds, setSelectedRepoIds] = useState<number[]>([]);
+  const [repoPickerLoading, setRepoPickerLoading] = useState(false);
   const [appearance, setAppearance] = useState<Appearance>(() => {
     try {
       const stored = window.localStorage.getItem('deploysense.appearance');
@@ -200,9 +208,14 @@ export default function App() {
     }
   }, [githubConfigured, githubIntegration?.last_successful_sync_at]);
 
-  useEffect(() => { void load(); }, [load]);
-  useEffect(() => { void probeHealth(); }, [probeHealth]);
-  useEffect(() => { void probeGithub(); }, [probeGithub]);
+  useEffect(() => { if (authStatus?.connected && authStatus.synced) void load(); }, [load, authStatus?.connected, authStatus?.synced]);
+  useEffect(() => {
+    apiRequest<AuthStatus>('/api/auth/status').then((status) => {
+      setAuthStatus(status); setAuthChecked(true);
+      if (status.connected && !status.synced) void fetchAvailableRepositories();
+    }).catch((authError) => { setAuthChecked(true); setError(describeApiError(authError)); });
+  }, []);
+  useEffect(() => { if (authStatus?.connected) { void probeHealth(); void probeGithub(); } }, [authStatus?.connected, probeHealth, probeGithub]);
   useEffect(() => {
     const onOffline = () => { setConnection('backend-unavailable'); setError('Your browser is offline. Reconnect and retry the DeploySense API.'); };
     const onOnline = () => { void probeHealth(); void probeGithub(); };
@@ -283,44 +296,47 @@ export default function App() {
     setToastIsError(false);
     setToast(refreshed && connected ? 'Workspace data refreshed' : 'Workspace refresh failed');
   };
-  const syncGithub = async () => {
-    setWorking(true); setError(''); setToast(''); setSyncProgress('Checking GitHub connection...');
+  const fetchAvailableRepositories = async () => {
+    setRepoPickerLoading(true);
     try {
-      const status = await apiRequest<GitHubIntegration>('/api/integrations/github');
-      setGithubIntegration(status); setGithubConfigured(status.token_configured);
-      if (status.status !== 'connected') {
-        setToastIsError(true);
-        setToast(status.message || githubStatusMessage(status.status));
-        return;
-      }
-      setSyncProgress('Fetching repositories from GitHub...');
-      await apiRequest('/api/repositories/sync', { method: 'POST' }, GITHUB_SYNC_TIMEOUT_MS);
-      const syncedRepos = await apiRequest<Repository[]>('/api/repositories');
-      const realRepos = syncedRepos.filter((item) => !item.is_synthetic);
-      for (const [index, item] of realRepos.entries()) {
-        setSyncProgress(`Syncing repository ${index + 1} of ${realRepos.length}: ${item.full_name}`);
-        await apiRequest(`/api/repositories/${item.id}/sync`, { method: 'POST' }, GITHUB_SYNC_TIMEOUT_MS);
-      }
-      setSyncProgress('Refreshing dashboard data...');
-      const refreshed = await load(false);
-      const latestStatus = await apiRequest<GitHubIntegration>('/api/integrations/github');
-      setGithubIntegration(latestStatus); setGithubConfigured(latestStatus.token_configured);
-      setToastIsError(false);
-      setToast(refreshed ? 'GitHub repositories and workflow runs synced' : 'GitHub sync completed; dashboard refresh failed');
-    } catch (e) {
-      const message = describeApiError(e);
-      if (e instanceof ApiRequestError && e.code && isGitHubStatus(e.code)) {
-        setGithubIntegration((current) => ({
-          status: e.code as Exclude<GitHubStatus, 'checking'>,
-          token_configured: e.code !== 'not_configured',
-          account_login: current?.account_login ?? null,
-          last_successful_sync_at: current?.last_successful_sync_at ?? null,
-          message,
-        }));
-        setGithubConfigured(e.code !== 'not_configured');
-      }
-      setToastIsError(true); setToast(message);
-    } finally { setWorking(false); setSyncProgress(''); }
+      const items = await apiRequest<AvailableRepository[]>('/api/repositories/available', undefined, GITHUB_SYNC_TIMEOUT_MS);
+      setAvailableRepos(items);
+      setSelectedRepoIds(items.filter((item) => item.selected).map((item) => item.github_id));
+    } catch (e) { setToastIsError(true); setToast(describeApiError(e)); }
+    finally { setRepoPickerLoading(false); }
+  };
+  const syncGithub = async () => {
+    setWorking(true); setError(''); setToast(''); setSyncProgress('Synchronizing selected repositories and workflow runs...');
+    try {
+      await apiRequest('/api/repositories/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repository_ids: selectedRepoIds }) }, GITHUB_SYNC_TIMEOUT_MS);
+      const status = await apiRequest<AuthStatus>('/api/auth/status');
+      setAuthStatus(status); setGithubIntegration(await apiRequest<GitHubIntegration>('/api/integrations/github'));
+      setToastIsError(false); setToast('Repositories and workflow runs synchronized');
+      await load(false);
+    } catch (e) { setToastIsError(true); setToast(describeApiError(e)); }
+    finally { setWorking(false); setSyncProgress(''); }
+  };
+  const syncExistingRepositories = async () => {
+    setWorking(true); setError(''); setSyncProgress('Checking selected GitHub repositories…');
+    try {
+      const items = await apiRequest<AvailableRepository[]>('/api/repositories/available', undefined, GITHUB_SYNC_TIMEOUT_MS);
+      const ids = items.filter((item) => item.selected).map((item) => item.github_id);
+      await apiRequest('/api/repositories/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repository_ids: ids }) }, GITHUB_SYNC_TIMEOUT_MS);
+      setToastIsError(false); setToast('Selected repositories synchronized');
+      await load(false);
+      setAuthStatus(await apiRequest<AuthStatus>('/api/auth/status'));
+    } catch (e) { setToastIsError(true); setToast(describeApiError(e)); }
+    finally { setWorking(false); setSyncProgress(''); }
+  };
+  const disconnectGithub = async () => {
+    setWorking(true);
+    try {
+      await apiRequest('/api/auth/disconnect', { method: 'POST' });
+      setAuthStatus({ connected: false, account: null, synced: false, repository_count: 0 });
+      setOverview(null); setRuns([]); setRepositories([]); setFailures(null); setEvaluation(null); setSelected(null); setDetail(null);
+      window.history.replaceState({}, '', '/'); setToast('GitHub disconnected'); setToastIsError(false);
+    } catch (e) { setToast(describeApiError(e)); setToastIsError(true); }
+    finally { setWorking(false); }
   };
   const analyze = async (mode: 'deterministic' | 'gemini') => {
     if (!selected) return;
@@ -351,6 +367,9 @@ export default function App() {
   const trendKeys = Array.from(new Set((failures?.by_day || []).flatMap((row) => Object.keys(row).filter((key) => key !== 'date'))));
 
   const activeTitle = selected ? 'Run Analysis' : page;
+  if (!authChecked) return <div className="auth-loading"><span className="spinner" /><p>Preparing your DeploySense workspace…</p></div>;
+  if (!authStatus?.connected) return <LandingPage error={new URLSearchParams(window.location.search).get('auth_error') || (authStatus === null && error ? 'api_unavailable' : null)} onConnect={() => { window.location.href = `${API_BASE_URL}/api/auth/github`; }} />;
+  if (!authStatus.synced) return <RepositoryOnboarding account={authStatus.account} repositories={availableRepos} selected={selectedRepoIds} setSelected={setSelectedRepoIds} loading={repoPickerLoading} working={working} onRefresh={fetchAvailableRepositories} onSync={() => void syncGithub()} onDisconnect={() => void disconnectGithub()} />;
   return <div className="app-shell">
     {mobileNav && <button className="drawer-scrim" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
     <aside className={`sidebar ${mobileNav ? 'sidebar-open' : ''}`}>
@@ -373,17 +392,16 @@ export default function App() {
       </div>)}
       <div className="sidebar-footer"><div className="environment"><span className={`live-dot ${connectionDot(connection)}`} /><span>{connectionLabel(connection)}</span>
       </div>
-        <div className="profile-row"><div className="profile-avatar">DS</div><div className="profile-copy"><b>Local workspace</b><small>{githubIntegration?.status === 'connected' ? `GitHub connected${githubIntegration.account_login ? ` as @${githubIntegration.account_login}` : ''}` : githubIntegration ? `GitHub ${githubStatusLabel(githubIntegration.status).toLowerCase()}` : 'Checking GitHub connection...'}</small></div><CircleHelp size={16} /></div>
+        <div className="profile-row"><div className="profile-avatar">{authStatus.account?.login?.slice(0,1).toUpperCase()}</div><div className="profile-copy"><b>@{authStatus.account?.login}</b><small>GitHub connected</small></div></div>
       </div>
     </aside>
 
     <main className="main-area">
       <header className="topbar"><button className="mobile-menu" onClick={() => setMobileNav(true)} aria-label="Open navigation"><Menu size={20} /></button>
-        <div className="breadcrumbs"><span>Workspace</span><ChevronRight size={14} /><b>{activeTitle}</b></div>
-        <div className="topbar-actions"><div className={`api-indicator ${connection !== 'connected' && connection !== 'connecting' ? 'down' : ''}`}><span className={`live-dot ${connectionDot(connection)}`} />{connectionLabel(connection)}</div>
+        <div className="topbar-brand"><span className="brand-symbol"><Activity size={17} /></span><b>DeploySense</b><nav className="top-nav" aria-label="Main navigation"><button className={page === 'Pipeline Runs' && !selected ? 'active' : ''} onClick={() => navigate('Pipeline Runs')}>Workflows</button><button className={page === 'Overview' || page === 'Failure Trends' ? 'active' : ''} onClick={() => navigate('Overview')}>Analytics</button></nav></div>
+        <div className="topbar-actions"><span className="connected-account">{authStatus.account?.login ? `@${authStatus.account.login}` : 'GitHub connected'}</span>
           <button className="icon-button" onClick={refresh} disabled={loading} aria-label="Refresh dashboard" title="Refresh"><RefreshCw size={16} className={loading ? 'spin-icon' : ''} /></button>
-          {!selected && <button className="button button-primary button-small" onClick={() => void syncGithub()} disabled={working || connection !== 'connected'}><Github size={15} />{working ? 'Syncing…' : 'Sync GitHub'}</button>}
-          <div className="top-avatar" title="Local workspace">DS</div>
+          <details className="account-menu"><summary><span className="account-avatar">{authStatus.account?.login?.slice(0,1).toUpperCase()}</span><ChevronDown size={14} /></summary><div className="account-dropdown"><strong>@{authStatus.account?.login}</strong><button onClick={() => void syncExistingRepositories()}>Sync repositories</button><button className="danger-action" onClick={() => void disconnectGithub()}>Disconnect GitHub</button></div></details>
         </div>
       </header>
       <div className="page-content">
@@ -407,6 +425,26 @@ export default function App() {
     </main>
     {toast && <div className={`toast ${toastIsError ? 'toast-error' : ''}`} role="status">{toastIsError ? <AlertCircle size={16} /> : <Check size={16} />}{toast}<button aria-label="Dismiss notification" onClick={() => setToast('')}><X size={14} /></button></div>}
   </div>;
+}
+
+function LandingPage({ error, onConnect }: { error: string | null; onConnect: () => void }) {
+  return <main className="landing-page"><header className="landing-nav"><div className="landing-brand"><span className="brand-symbol"><Activity size={18} /></span><b>DeploySense</b></div><span className="landing-tag">CI/CD observability</span></header>
+    <section className="landing-hero"><div className="hero-copy"><div className="hero-kicker"><span className="live-dot" /> BUILT FOR ENGINEERING TEAMS</div><h1>Know why your<br/><em>builds break.</em></h1><p className="hero-description">Monitor GitHub Actions, detect failed workflows, and turn noisy build logs into clear, evidence-backed explanations.</p>
+      {error && <div className="landing-error" role="alert">{error === 'invalid_state' ? 'GitHub authorization could not be verified. Please try connecting again.' : error === 'api_unavailable' ? 'Cannot reach the DeploySense API. Start the backend and refresh this page.' : 'GitHub authorization was unsuccessful. Please try again.'}</div>}
+      <button className="connect-button" onClick={onConnect}><Github size={19}/> Connect GitHub <ArrowRight size={17}/></button><div className="permission-note"><ShieldCheck size={16}/><span>Secure sign-in. Your GitHub token stays encrypted on the DeploySense server.</span></div></div>
+      <div className="hero-preview" aria-label="Workflow monitoring preview"><div className="preview-top"><span className="preview-dot"/><span>WORKFLOW HEALTH</span><span className="preview-live">LIVE VIEW</span></div><div className="preview-title">Deployment pipeline <span className="preview-pill">3 workflows</span></div><div className="preview-metric"><strong>94.8%</strong><span>success rate <small>Last 30 days</small></span><div className="preview-spark"><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/></div></div><div className="preview-run"><span className="run-state failed"><AlertTriangle size={14}/></span><div><b>build-and-test.yml</b><small>main · 2 minutes ago</small></div><span className="run-failed">Failed</span></div><div className="preview-analysis"><span><Sparkles size={15}/> FAILURE INSIGHT</span><b>Dependency installation failed</b><p>Evidence found in step: Install dependencies</p></div><div className="preview-run"><span className="run-state passed"><CheckCircle2 size={14}/></span><div><b>deploy-production.yml</b><small>main · 18 minutes ago</small></div><span className="run-passed">Passed</span></div></div></section>
+    <section className="capability-grid"><article><span><Activity size={18}/></span><h3>Workflow monitoring</h3><p>Bring repository workflow runs into one focused workspace.</p></article><article><span><AlertTriangle size={18}/></span><h3>Failure detection</h3><p>Find failed executions and inspect the logs behind them.</p></article><article><span><Sparkles size={18}/></span><h3>AI-powered analysis</h3><p>Get deterministic diagnostics or Gemini-assisted explanations with supporting evidence.</p></article></section>
+    <footer className="landing-footer"><span>DeploySense</span><span>GitHub access is used to read repository metadata, Actions runs, and workflow logs for repositories you select.</span></footer>
+  </main>;
+}
+
+function RepositoryOnboarding({ account, repositories, selected, setSelected, loading, working, onRefresh, onSync, onDisconnect }: {
+  account: AuthStatus['account']; repositories: AvailableRepository[]; selected: number[]; setSelected: (ids: number[]) => void; loading: boolean; working: boolean; onRefresh: () => void; onSync: () => void; onDisconnect: () => void;
+}) {
+  const toggle = (id: number, checked: boolean) => setSelected(checked ? [...selected, id] : selected.filter((item) => item !== id));
+  return <main className="repo-onboarding"><header className="landing-nav"><div className="landing-brand"><span className="brand-symbol"><Activity size={18}/></span><b>DeploySense</b></div><button className="text-button" onClick={onDisconnect}>Disconnect @{account?.login}</button></header><section className="repo-card"><div className="repo-step">GITHUB CONNECTED <span>STEP 2 OF 2</span></div><h1>Choose what to monitor.</h1><p className="repo-intro">Select the repositories whose GitHub Actions workflows you want to bring into DeploySense.</p><div className="connected-user"><img src={account?.avatar_url || ''} alt=""/><span><b>@{account?.login}</b><small>Authenticated with GitHub</small></span><span className="verified"><CheckCircle2 size={15}/> Connected</span></div><div className="repo-list-heading"><b>Available repositories</b><button className="text-button" onClick={onRefresh} disabled={loading}><RefreshCw size={14}/> Refresh list</button></div>
+      {loading ? <div className="repo-empty"><span className="spinner"/>Loading accessible repositories…</div> : repositories.length ? <div className="repo-list">{repositories.map((repo) => <label className="repo-option" key={repo.github_id}><input type="checkbox" checked={selected.includes(repo.github_id)} onChange={(event) => toggle(repo.github_id,event.target.checked)}/><span className="repo-glyph"><GitBranch size={16}/></span><span className="repo-option-copy"><b>{repo.full_name}</b><small>{repo.description || (repo.private ? 'Private repository' : 'Public repository')}</small></span><span className="repo-visibility">{repo.private ? 'Private' : 'Public'}</span></label>)}</div> : <div className="repo-empty"><Github size={22}/><b>No accessible repositories found</b><span>Check that your GitHub account has repositories and refresh the list.</span></div>}
+      <div className="repo-actions"><span>{selected.length} selected</span><button className="connect-button" onClick={onSync} disabled={working || loading || (repositories.length > 0 && selected.length === 0)}>{working ? 'Synchronizing…' : repositories.length ? 'Sync selected repositories' : 'Finish setup'} <ArrowRight size={16}/></button></div><p className="repo-security"><ShieldCheck size={15}/> DeploySense only imports repositories you select. You can change this selection later.</p></section></main>;
 }
 
 function pageDescription(page: Page) {
@@ -518,7 +556,7 @@ function OverviewPage({ overview, runs, failures, failureByDay, categories, anal
       </Panel>
     </div>
     <Panel title="Recent pipeline activity" eyebrow="LATEST EXECUTIONS" action={<button className="text-button" onClick={() => onNavigate('Pipeline Runs')}>View all runs <ArrowRight size={14} /></button>} className="table-panel">
-      {runs.length ? <RunsTable runs={runs} onOpen={onOpen} compact /> : <EmptyState icon={Activity} title="No workflow runs found" description="Sync repositories from GitHub or load sample data to get started." />}
+      {runs.length ? <RunsTable runs={runs} onOpen={onOpen} compact /> : <EmptyState icon={Activity} title="No workflow runs found" description="Choose repositories and synchronize GitHub Actions runs to get started." />}
       <div className="panel-footnote">Showing {runs.length} recent runs from {overview?.sample_size ?? 0} stored executions{failures ? ` · ${failures.sample_size} failed runs in trend data` : ''}.</div>
     </Panel>
   </>;

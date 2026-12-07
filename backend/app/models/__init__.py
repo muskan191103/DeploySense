@@ -9,12 +9,27 @@ def now():
     return datetime.now(timezone.utc)
 
 
+class GitHubAccount(Base):
+    __tablename__ = "github_accounts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    github_id: Mapped[int] = mapped_column(Integer, unique=True, index=True)
+    login: Mapped[str] = mapped_column(String(255), index=True)
+    avatar_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    encrypted_access_token: Mapped[str] = mapped_column(Text)
+    connected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    repositories: Mapped[list["Repository"]] = relationship(back_populates="account", cascade="all, delete-orphan")
+
+
 class Repository(Base):
     __tablename__ = "repositories"
     id: Mapped[int] = mapped_column(primary_key=True)
-    full_name: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    __table_args__ = (UniqueConstraint("account_id", "full_name", name="uq_repositories_account_full_name"),)
+    account_id: Mapped[int | None] = mapped_column(ForeignKey("github_accounts.id", ondelete="CASCADE"), nullable=True, index=True)
+    full_name: Mapped[str] = mapped_column(String(255), index=True)
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=False)
-    runs: Mapped[list["WorkflowRun"]] = relationship(back_populates="repository")
+    runs: Mapped[list["WorkflowRun"]] = relationship(back_populates="repository", cascade="all, delete-orphan")
+    account: Mapped[GitHubAccount | None] = relationship(back_populates="repositories")
 
 
 class WorkflowRun(Base):
@@ -35,6 +50,7 @@ class WorkflowRun(Base):
     is_synthetic: Mapped[bool] = mapped_column(Boolean, default=False)
     repository: Mapped[Repository] = relationship(back_populates="runs")
     analysis: Mapped["Analysis | None"] = relationship(back_populates="run", cascade="all, delete-orphan", uselist=False)
+    evaluations: Mapped[list["Evaluation"]] = relationship(back_populates="run", cascade="all, delete-orphan")
 
 
 class Analysis(Base):
@@ -63,3 +79,4 @@ class Evaluation(Base):
     assisted_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     synthetic: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    run: Mapped[WorkflowRun] = relationship(back_populates="evaluations")

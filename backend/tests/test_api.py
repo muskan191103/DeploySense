@@ -7,10 +7,19 @@ from app.main import app, health
 import app.main as api_module
 from fastapi.testclient import TestClient
 from app.db.session import Base, get_db
-from app.models import Repository, WorkflowRun
+from app.models import GitHubAccount, Repository, WorkflowRun
+from app.services.auth import SESSION_COOKIE, create_session, encrypt_token
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+
+def create_test_account(db, monkeypatch, login="octo-user"):
+    monkeypatch.setattr(api_module.settings, "session_secret", "test-session-secret-that-is-long-enough")
+    monkeypatch.setattr(api_module.settings, "token_encryption_key", "test-encryption-secret-that-is-long-enough")
+    account = GitHubAccount(github_id=98765, login=login, encrypted_access_token=encrypt_token("fake-token"))
+    db.add(account); db.flush()
+    return account
+
 
 def test_health_and_run_pagination():
     assert health()["status"] == "ok"
@@ -45,12 +54,13 @@ def test_cors_allows_both_local_frontend_origins():
         assert response.headers["access-control-allow-origin"] == origin
 
 
-def test_run_analysis_detail_and_similar_api_flow():
+def test_run_analysis_detail_and_similar_api_flow(monkeypatch):
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
     with TestingSession() as db:
-        repository = Repository(full_name="example/api", is_synthetic=True)
+        account = create_test_account(db, monkeypatch)
+        repository = Repository(account_id=account.id, full_name="example/api", is_synthetic=False)
         db.add(repository)
         db.flush()
         run = WorkflowRun(
@@ -61,6 +71,7 @@ def test_run_analysis_detail_and_similar_api_flow():
         db.add(run)
         db.commit()
         run_id = run.id
+        account_id = account.id
 
     def override_db():
         with TestingSession() as db:
@@ -69,10 +80,8 @@ def test_run_analysis_detail_and_similar_api_flow():
     app.dependency_overrides[get_db] = override_db
     try:
         client = TestClient(app)
-        analyzed = client.post(
-            f"/api/runs/{run_id}/analyze",
-            json={"mode": "deterministic"},
-        )
+        client.cookies.set(SESSION_COOKIE, create_session(account_id))
+        analyzed = client.post(f"/api/runs/{run_id}/analyze", json={"mode": "deterministic"})
         assert analyzed.status_code == 200
         assert analyzed.json()["category"] == "Test failure"
         assert analyzed.json()["evidence"][0]["line"] == 2
@@ -90,8 +99,8 @@ def test_github_sync_is_idempotent(monkeypatch):
     Base.metadata.create_all(test_engine)
     TestingSession = sessionmaker(bind=test_engine, autoflush=False, autocommit=False)
 
-    async def repositories():
-        return [{"full_name": "octo/project"}]
+    async def repositories(token=None):
+        return [{"id": 12345, "full_name": "octo/project", "private": False}]
 
     remote_run = {
         "id": 4041, "name": "CI", "head_branch": "main", "head_sha": "abc123",
@@ -101,23 +110,33 @@ def test_github_sync_is_idempotent(monkeypatch):
         "html_url": "https://github.com/octo/project/actions/runs/4041",
     }
 
-    async def workflow_runs(_owner, _repo):
+    async def workflow_runs(_owner, _repo, token=None):
         return {"workflow_runs": [remote_run.copy()]}
+
+    async def run_log_text(_owner, _repo, _run_id, token=None):
+        return "Unit test failure"
 
     def override_db():
         with TestingSession() as db:
             yield db
 
+    with TestingSession() as db:
+        account = create_test_account(db, monkeypatch)
+        account_id = account.id
+        db.commit()
     monkeypatch.setattr(api_module.github, "repositories", repositories)
     monkeypatch.setattr(api_module.github, "workflow_runs", workflow_runs)
+    monkeypatch.setattr(api_module.github, "run_log_text", run_log_text)
     app.dependency_overrides[get_db] = override_db
     try:
         client = TestClient(app)
-        assert client.post("/api/repositories/sync").json()["created"] == 1
+        client.cookies.set(SESSION_COOKIE, create_session(account_id))
+        result = client.post("/api/repositories/sync", json={"repository_ids": [12345]})
+        assert result.status_code == 200 and result.json()["synced"] == 1
         repository_id = client.get("/api/repositories").json()[0]["id"]
         first = client.post(f"/api/repositories/{repository_id}/sync").json()
         second = client.post(f"/api/repositories/{repository_id}/sync").json()
-        assert first["imported"] == 1 and second["imported"] == 0
+        assert first["imported"] == 0 and second["imported"] == 0
         runs = client.get("/api/runs?page_size=10").json()
         assert runs["total"] == 1
         assert runs["items"][0]["duration_seconds"] == 90
@@ -183,12 +202,14 @@ def test_signed_github_webhook_updates_existing_run(monkeypatch):
         )
         assert response.status_code == 200
         assert response.json() == {"accepted": True, "processed": True}
-        run = client.get("/api/runs?page_size=10").json()["items"][0]
-        assert run["workflow_name"] == "CI"
-        assert run["branch"] == "main"
-        assert run["status"] == "completed"
-        assert run["conclusion"] == "success"
-        assert run["duration_seconds"] == 120
+        assert client.get("/api/runs?page_size=10").status_code == 401
+        with TestingSession() as db:
+            run = db.query(WorkflowRun).filter_by(github_id="4041").one()
+            assert run.workflow_name == "CI"
+            assert run.branch == "main"
+            assert run.status == "completed"
+            assert run.conclusion == "success"
+            assert run.duration_seconds == 120
     finally:
         app.dependency_overrides.pop(get_db, None)
         test_engine.dispose()
