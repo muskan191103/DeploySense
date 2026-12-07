@@ -45,7 +45,7 @@ def test_cors_allows_both_local_frontend_origins():
         assert response.headers["access-control-allow-origin"] == origin
 
 
-def test_run_analysis_detail_and_similar_api_flow(monkeypatch):
+def test_run_analysis_detail_and_similar_api_flow():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
@@ -66,14 +66,13 @@ def test_run_analysis_detail_and_similar_api_flow(monkeypatch):
         with TestingSession() as db:
             yield db
 
-    async def deterministic_only(_context):
-        return None
-
     app.dependency_overrides[get_db] = override_db
-    monkeypatch.setattr(api_module, "analyze_with_llm", deterministic_only)
     try:
         client = TestClient(app)
-        analyzed = client.post(f"/api/runs/{run_id}/analyze")
+        analyzed = client.post(
+            f"/api/runs/{run_id}/analyze",
+            json={"mode": "deterministic"},
+        )
         assert analyzed.status_code == 200
         assert analyzed.json()["category"] == "Test failure"
         assert analyzed.json()["evidence"][0]["line"] == 2
