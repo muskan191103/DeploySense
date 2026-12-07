@@ -5,20 +5,24 @@ from fastapi import FastAPI, Depends, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func, text
+from sqlalchemy import select, func, text, delete
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 from app.core.config import settings
 from app.db.session import Base, engine, get_db
 from app.models import Repository, WorkflowRun, Analysis, Evaluation
 from app.services.analysis import classify, validate_evidence, preprocess
-from app.services.llm import analyze_with_llm
+from app.services.llm import analyze_with_gemini
 from app.services import github
 from app.evaluation.metrics import calculate
 
 app = FastAPI(title="DeploySense API", description="Evidence-first CI/CD failure intelligence", version="0.1.0")
 logger = logging.getLogger("deploysense")
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in settings.cors_origins.split(",")], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+
+class AnalyzeRequest(BaseModel):
+    mode: str = "deterministic"
 
 
 class EvaluationIn(BaseModel):
@@ -77,14 +81,37 @@ async def sync_repositories(db: Session = Depends(get_db)):
     except Exception as exc:
         logger.exception("GitHub repository synchronization failed")
         raise HTTPException(status_code=502, detail="GitHub repository synchronization failed") from exc
+
+    # Remove sample workflow data only after GitHub has returned successfully.
+    synthetic_run_ids = list(db.scalars(
+        select(WorkflowRun.id).where(WorkflowRun.is_synthetic.is_(True))
+    ))
+    if synthetic_run_ids:
+        db.execute(delete(Evaluation).where(Evaluation.run_id.in_(synthetic_run_ids)))
+        db.execute(delete(Analysis).where(Analysis.run_id.in_(synthetic_run_ids)))
+        db.execute(delete(WorkflowRun).where(WorkflowRun.id.in_(synthetic_run_ids)))
+
+    remote_names = {item["full_name"] for item in remote}
+    synthetic_repos = db.scalars(
+        select(Repository).where(Repository.is_synthetic.is_(True))
+    ).all()
+    for sample_repo in synthetic_repos:
+        if sample_repo.full_name in remote_names:
+            sample_repo.is_synthetic = False
+        else:
+            db.delete(sample_repo)
+
     created = 0
     for item in remote:
         obj = db.scalar(select(Repository).where(Repository.full_name == item["full_name"]))
         if obj is None:
-            db.add(Repository(full_name=item["full_name"], is_synthetic=False)); created += 1
+            db.add(Repository(full_name=item["full_name"], is_synthetic=False))
+            created += 1
+        else:
+            obj.is_synthetic = False
     db.commit()
     github.mark_sync_succeeded()
-    return {"synced": len(remote), "created": created}
+    return {"synced": len(remote), "created": created, "sample_data_removed": len(synthetic_run_ids)}
 
 
 @app.post("/api/repositories/{repository_id}/sync")
@@ -158,26 +185,49 @@ def get_run(run_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/api/runs/{run_id}/analyze")
-async def analyze_run(run_id: int, db: Session = Depends(get_db)):
+async def analyze_run(run_id: int, payload: AnalyzeRequest, db: Session = Depends(get_db)):
     run = db.scalar(select(WorkflowRun).options(joinedload(WorkflowRun.repository)).where(WorkflowRun.id == run_id))
-    if not run: raise HTTPException(404, "Run not found")
-    deterministic = classify(run.log_text)
-    result = {k: v for k, v in deterministic.items() if k != "cleaned_log"}
-    try:
-        llm_result = await analyze_with_llm({"workflow": run.workflow_name, "repository": run.repository.full_name, "preprocessed_log": deterministic["cleaned_log"], "classification": result})
-    except Exception:
-        logger.warning("LLM analysis unavailable or failed schema validation for run %s; using deterministic result", run.id)
-        llm_result = None
-    if llm_result:
-        llm_result["evidence"] = validate_evidence(llm_result, run.log_text)["evidence"]
-        llm_result["is_live_ai"] = True
-        result = llm_result
-    else:
+    if not run:
+        raise HTTPException(404, "Run not found")
+    if run.conclusion != "failure":
+        raise HTTPException(400, "Only failed workflow runs can be analyzed.")
+
+    mode = payload.mode.lower()
+    if mode not in {"deterministic", "gemini"}:
+        raise HTTPException(422, "Analysis mode must be 'deterministic' or 'gemini'.")
+
+    if mode == "deterministic":
+        deterministic = classify(run.log_text)
+        result = {k: v for k, v in deterministic.items() if k != "cleaned_log"}
         result["is_live_ai"] = False
         result["analysis_source"] = "deterministic rules"
+    else:
+        if not run.log_text.strip():
+            raise HTTPException(400, "No workflow logs are available for Gemini analysis.")
+        if not settings.gemini_api_key:
+            raise HTTPException(503, "Gemini is not configured. Add GEMINI_API_KEY to the backend environment.")
+        try:
+            result = await analyze_with_gemini({
+                "workflow": run.workflow_name,
+                "repository": run.repository.full_name,
+                "preprocessed_log": preprocess(run.log_text)[0],
+            })
+        except Exception as exc:
+            logger.exception("Gemini analysis failed for run %s", run.id)
+            raise HTTPException(502, "Gemini analysis failed. Check the API key, model name, and service availability.") from exc
+        result["evidence"] = validate_evidence(result, run.log_text)["evidence"]
+        result["is_live_ai"] = True
+        result["analysis_source"] = "Gemini AI"
+
     row = db.scalar(select(Analysis).where(Analysis.run_id == run.id))
-    if row is None: row = Analysis(run_id=run.id, category=result["category"], confidence=result["confidence"], summary=result["summary"], payload=result); db.add(row)
-    else: row.category=result["category"]; row.confidence=result["confidence"]; row.summary=result["summary"]; row.payload=result
+    if row is None:
+        row = Analysis(run_id=run.id, category=result["category"], confidence=result["confidence"], summary=result["summary"], payload=result)
+        db.add(row)
+    else:
+        row.category = result["category"]
+        row.confidence = result["confidence"]
+        row.summary = result["summary"]
+        row.payload = result
     db.commit()
     return result
 

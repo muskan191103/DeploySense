@@ -322,11 +322,15 @@ export default function App() {
       setToastIsError(true); setToast(message);
     } finally { setWorking(false); setSyncProgress(''); }
   };
-  const analyze = async () => {
+  const analyze = async (mode: 'deterministic' | 'gemini') => {
     if (!selected) return;
     setWorking(true); setError('');
     try {
-      const result = await apiRequest<Analysis>(`/api/runs/${selected.id}/analyze`, { method: 'POST' });
+      const result = await apiRequest<Analysis>(`/api/runs/${selected.id}/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      }, 90_000);
       setDetail((current) => current ? { ...current, analysis: result } : current);
       setToastIsError(false); setToast('Failure analysis complete'); await load(false);
     } catch (e) { const message = describeApiError(e); setError(message); setToastIsError(true); setToast(message); }
@@ -386,7 +390,7 @@ export default function App() {
         {working && syncProgress && <div className="sync-progress" role="status" aria-live="polite"><RefreshCw size={15} className="spin-icon" /><span>{syncProgress}</span></div>}
         {error && <div className="error-banner" role="alert"><AlertTriangle size={17} /><span>{error}</span><button onClick={() => selected ? void openRun(selected) : void refresh()}>Retry</button><button className="banner-close" aria-label="Dismiss error" onClick={() => setError('')}><X size={15} /></button></div>}
         {!selected && page === 'Overview' && connection === 'connected' && githubIntegration && githubIntegration.status !== 'connected' && <GitHubNotice integration={githubIntegration} onConfigure={() => navigate('Settings')} onRetry={() => void probeGithub()} />}
-        {selected ? <RunAnalysis run={selected} detail={detail} similar={similar} loading={detailLoading} working={working} onBack={() => window.history.length > 1 ? window.history.back() : navigate('Pipeline Runs')} onAnalyze={() => void analyze()} onOpen={openRun} onCopyLogs={() => void copyLogs()} /> : <>
+        {selected ? <RunAnalysis run={selected} detail={detail} similar={similar} loading={detailLoading} working={working} onBack={() => window.history.length > 1 ? window.history.back() : navigate('Pipeline Runs')} onAnalyze={(mode) => void analyze(mode)} onOpen={openRun} onCopyLogs={() => void copyLogs()} /> : <>
           {page !== 'Settings' && <PageHeading page={page} subtitle={pageDescription(page)} action={page === 'Overview' || page === 'Pipeline Runs' || page === 'Run History' ? <>
             <label className="select-wrap"><GitBranch size={15} /><select aria-label="Filter by repository" value={repo} onChange={(event) => setRepo(event.target.value)}><option value="">All repositories</option>{repositories.map((item) => <option value={item.full_name} key={item.id}>{item.full_name}</option>)}</select><ChevronDown size={14} /></label>
             <button className="button button-secondary" onClick={refresh} disabled={loading}><RefreshCw size={15} />Refresh</button>
@@ -604,21 +608,22 @@ function EvaluationPage({ evaluation, evaluationError }: { evaluation: Evaluatio
 
 function RunAnalysis({ run, detail, similar, loading, working, onBack, onAnalyze, onOpen, onCopyLogs }: {
   run: Run; detail: RunDetail | null; similar: Run[]; loading: boolean; working: boolean; onBack: () => void;
-  onAnalyze: () => void; onOpen: (run: Run) => void; onCopyLogs: () => void;
+  onAnalyze: (mode: 'deterministic' | 'gemini') => void; onOpen: (run: Run) => void; onCopyLogs: () => void;
 }) {
+  const [analysisMode, setAnalysisMode] = useState<'deterministic' | 'gemini'>('deterministic');
   const analysis = detail?.analysis || run.analysis;
   const canAnalyze = run.conclusion === 'failure';
   const confidence = Math.max(0, Math.min(100, Math.round((analysis?.confidence || 0) * 100)));
   return <>
     <button className="back-link" onClick={onBack}><ChevronLeft size={16} />Back to runs</button>
     <div className="analysis-header"><div className="analysis-run-icon"><FileCode2 size={20} /></div><div className="analysis-run-title"><div className="analysis-title-line"><h1>{run.workflow_name}</h1><StatusBadge run={run} />{run.is_synthetic && <span className="synthetic-tag">SAMPLE RUN</span>}</div><div className="run-metadata"><span>{run.repository}</span><i>·</i><span><GitBranch size={13} />{run.branch}</span><i>·</i><span>Run #{run.github_id}</span><i>·</i><span><Clock3 size={13} />{formatDate(run.started_at)}</span></div></div>
-      <div className="analysis-header-actions">{run.html_url && <a className="button button-secondary" href={run.html_url} target="_blank" rel="noreferrer"><ExternalLink size={15} />View on GitHub</a>}{!analysis && canAnalyze && <button className="button button-primary" disabled={working || loading} onClick={onAnalyze}>{working ? <span className="spinner light" /> : <Sparkles size={15} />}{working ? 'Analyzing…' : 'Analyze failure'}</button>}</div>
+      <div className="analysis-header-actions">{run.html_url && <a className="button button-secondary" href={run.html_url} target="_blank" rel="noreferrer"><ExternalLink size={15} />View on GitHub</a>}{canAnalyze && <><label className="select-wrap"><span>Method</span><select aria-label="Analysis method" value={analysisMode} onChange={(event) => setAnalysisMode(event.target.value as 'deterministic' | 'gemini')}><option value="deterministic">Deterministic</option><option value="gemini">Gemini AI</option></select><ChevronDown size={14} /></label><button className="button button-primary" disabled={working || loading} onClick={() => onAnalyze(analysisMode)}>{working ? <span className="spinner light" /> : <Sparkles size={15} />}{working ? 'Analyzing…' : analysis ? 'Re-analyze' : 'Analyze failure'}</button></>}</div>
     </div>
     {loading ? <LoadingState /> : <div className="analysis-layout">
       <div className="analysis-main-column">
         <Panel title="Failure analysis" eyebrow="WHAT HAPPENED" className="summary-panel">
-          {analysis ? <><div className="summary-category"><span className="category-chip"><AlertTriangle size={14} />{analysis.category || 'Unclassified failure'}</span><span className={`source-chip ${analysis.is_live_ai ? 'ai' : ''}`}><span />{analysis.is_live_ai ? 'AI assisted' : 'Rule based'}</span></div><p className="analysis-summary">{analysis.summary || 'No summary was returned for this run.'}</p><div className="confidence-row"><span>Model confidence</span><div className="confidence-track"><i style={{ width: `${confidence}%` }} /></div><b>{confidence}%</b></div></>
-            : <div className="analysis-empty"><div className="empty-icon"><Sparkles size={20} /></div><div><b>{canAnalyze ? 'Analysis has not been run' : 'No failure analysis available'}</b><p>{canAnalyze ? 'Analyze this failed run to classify it and surface log evidence.' : 'Analysis is available for runs with a failure conclusion.'}</p></div>{canAnalyze && <button className="button button-primary" disabled={working} onClick={onAnalyze}>{working ? 'Analyzing…' : 'Analyze failure'}</button>}</div>}
+          {analysis ? <><div className="summary-category"><span className="category-chip"><AlertTriangle size={14} />{analysis.category || 'Unclassified failure'}</span><span className={`source-chip ${analysis.is_live_ai ? 'ai' : ''}`}><span />{analysis.is_live_ai ? 'Gemini AI' : 'Deterministic'}</span></div><p className="analysis-summary">{analysis.summary || 'No summary was returned for this run.'}</p><div className="confidence-row"><span>Model confidence</span><div className="confidence-track"><i style={{ width: `${confidence}%` }} /></div><b>{confidence}%</b></div></>
+            : <div className="analysis-empty"><div className="empty-icon"><Sparkles size={20} /></div><div><b>{canAnalyze ? 'Analysis has not been run' : 'No failure analysis available'}</b><p>{canAnalyze ? 'Analyze this failed run to classify it and surface log evidence.' : 'Analysis is available for runs with a failure conclusion.'}</p></div>{canAnalyze && <button className="button button-primary" disabled={working} onClick={() => onAnalyze(analysisMode)}>{working ? 'Analyzing…' : 'Analyze failure'}</button>}</div>}
         </Panel>
         <Panel title="Supporting log evidence" eyebrow="SOURCE LINES" className="evidence-panel">
           {analysis?.evidence?.length ? <div className="evidence-list">{analysis.evidence.map((item, index) => <div className="evidence-row" key={`${item.line}-${index}`}><span className="evidence-line">{item.line ? `L${item.line}` : '—'}</span><code>{item.excerpt}</code></div>)}</div> : <div className="section-empty">{analysis ? 'No validated log excerpts were returned.' : 'Run an analysis to surface supporting lines from the log.'}</div>}
