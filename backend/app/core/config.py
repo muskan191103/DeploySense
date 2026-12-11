@@ -14,11 +14,17 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./backend/deploysense.db"
     synthetic_data_mode: bool = True
     github_token: str | None = None
-    openai_api_key: str | None = None
-    openai_model: str | None = None
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-3.8-flash"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     max_log_chars: int = 20000
     github_webhook_secret: str | None = None
+    github_client_id: str | None = None
+    github_client_secret: str | None = None
+    session_secret: str | None = None
+    token_encryption_key: str | None = None
+    frontend_url: str = "http://localhost:5173"
+    backend_url: str = "http://localhost:8000"
 
 
 settings = Settings()

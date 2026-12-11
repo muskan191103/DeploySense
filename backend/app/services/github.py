@@ -47,6 +47,8 @@ def _check_response(response: httpx.Response) -> None:
             "GitHub denied access. Check the token's repository and Actions permissions.",
             403,
         )
+    if status == 404:
+        raise GitHubIntegrationError("not_found", "GitHub could not find this repository resource.", 404)
     if status >= 500:
         raise GitHubIntegrationError(
             "temporarily_unavailable", "GitHub is temporarily unavailable. Try again shortly.", 503
@@ -57,8 +59,9 @@ def _check_response(response: httpx.Response) -> None:
         )
 
 
-async def request(path: str, params: dict | None = None):
-    if not settings.github_token:
+async def request(path: str, params: dict | None = None, token: str | None = None):
+    token = token or settings.github_token
+    if not token:
         raise GitHubIntegrationError(
             "not_configured",
             "GitHub is not connected. Configure GITHUB_TOKEN in the backend environment.",
@@ -66,7 +69,7 @@ async def request(path: str, params: dict | None = None):
         )
     headers = {
         "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {settings.github_token}",
+        "Authorization": f"Bearer {token}",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     try:
@@ -84,32 +87,36 @@ async def request(path: str, params: dict | None = None):
     return response.json()
 
 
-async def repositories():
-    return await _all_pages("/user/repos", {"sort": "updated"})
+async def repositories(token: str | None = None):
+    return await _all_pages("/user/repos", {"sort": "updated", "per_page": 100, "visibility": "all", "affiliation": "owner,collaborator,organization_member"}, token=token)
 
 
-async def workflow_runs(owner: str, repo: str):
-    runs = await _all_pages(f"/repos/{owner}/{repo}/actions/runs", collection_key="workflow_runs")
+async def workflow_runs(owner: str, repo: str, token: str | None = None):
+    try:
+        runs = await _all_pages(f"/repos/{owner}/{repo}/actions/runs", collection_key="workflow_runs", token=token)
+    except GitHubIntegrationError as exc:
+        # GitHub can return 404 when Actions is disabled for an otherwise accessible repository.
+        if exc.http_status == 404:
+            return {"workflow_runs": []}
+        raise
     return {"workflow_runs": runs}
 
 
-async def run_jobs(owner: str, repo: str, run_id: int):
+async def run_jobs(owner: str, repo: str, run_id: int, token: str | None = None):
     jobs = await _all_pages(
         f"/repos/{owner}/{repo}/actions/runs/{run_id}/jobs",
-        collection_key="jobs",
+        collection_key="jobs", token=token,
     )
     return {"jobs": jobs}
 
 
-async def _all_pages(path: str, params: dict | None = None, collection_key: str | None = None) -> list:
+async def _all_pages(path: str, params: dict | None = None, collection_key: str | None = None, token: str | None = None) -> list:
     page_size = 100
     page = 1
     items = []
     while True:
-        response = await request(
-            path,
-            {**(params or {}), "per_page": page_size, "page": page},
-        )
+        page_params = {**(params or {}), "per_page": page_size, "page": page}
+        response = await request(path, page_params, token=token) if token else await request(path, page_params)
         page_items = response if collection_key is None else response.get(collection_key)
         if not isinstance(page_items, list):
             raise GitHubIntegrationError(
@@ -143,8 +150,9 @@ async def integration_status() -> dict:
     return {**base, "status": "connected", "account_login": login, "message": None}
 
 
-async def run_log_text(owner: str, repo: str, run_id: int) -> str:
-    if not settings.github_token:
+async def run_log_text(owner: str, repo: str, run_id: int, token: str | None = None) -> str:
+    token = token or settings.github_token
+    if not token:
         raise GitHubIntegrationError(
             "not_configured",
             "GitHub is not connected. Configure GITHUB_TOKEN in the backend environment.",
@@ -152,7 +160,7 @@ async def run_log_text(owner: str, repo: str, run_id: int) -> str:
         )
     headers = {
         "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {settings.github_token}",
+        "Authorization": f"Bearer {token}",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     try:
