@@ -63,10 +63,10 @@ def validate_evidence(result: dict, log: str) -> dict:
         line = evidence.get("line")
         if not isinstance(excerpt, str) or not excerpt:
             continue
-        if isinstance(line, int) and 1 <= line <= len(source):
-            if source[line - 1] == excerpt:
-                valid.append(evidence)
-        elif excerpt in source:
+        matches = [index for index, source_line in enumerate(source, start=1) if excerpt in source_line]
+        if isinstance(line, int) and line in matches:
             valid.append(evidence)
+        elif len(matches) == 1:
+            valid.append({**evidence, "line": matches[0]})
     result["evidence"] = valid
     return result
